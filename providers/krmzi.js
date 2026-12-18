@@ -1,35 +1,39 @@
 /**
  * Krmizi / Qrmzi provider for Nuvio
- * Version: 0.21.1
+ * Version: 0.31.0
+ * Profile: fast
  *
  * Accuracy-first flow:
  * TMDB localized + alternative titles -> parallel source searches -> verified
  * series page -> exact episode inside that page -> page-owned player ->
  * AlbaPlayer servers for that episode only -> public HLS/MP4 sources.
- * Search Krmizi, ShoofLive and Qisat independently; combine every source result.
+ * Search each registered catalog independently; combine every source result.
  * Arabic translation is required: only Arabic-tagged streams are returned, and
  * the original-Turkish catalogs NOW, DDizi and TVDiziler are not registered.
  *
- * 1080p ONLY: only streams whose detected quality is exactly "1080p" are
- * returned. Every other resolution is discarded. The language tag on each
+ * The provider never crawls related posts or arbitrary page links. It uses
+ * Promise chains and the modules exposed by Nuvio's QuickJS/Hermes runtime.
  */
 
 "use strict";
 
 var cheerio = require("cheerio-without-node-native");
 
-var VERSION = "0.21.1";
-var TARGET_QUALITY = "1080p";
+var VERSION = "0.31.0";
+// Which half of the catalogs this build searches. scripts/build-profiles.js
+// copies this file and flips the next line to "archive" for krmizi-archive.js.
+var SOURCE_PROFILE = "single";
+// The fast profile searches three catalogs, so it gets a tighter wall clock.
+var REQUEST_BUDGET_MS = 12000;
 var TMDB_BASE = "https://www.themoviedb.org";
 var SOURCES = [
-  { name: "Krmizi", bases: ["https://qrmizitv.com", "https://krmzitv.com", "https://www.qrmzi.tv", "https://w3.qrmzi.cyou", "https://v2.qrmzi.website"], index: "/all-turkish-series/" },
-  { name: "ShoofLive", bases: ["https://s5.shooflive.cyou", "https://s2.shooflive.cyou", "https://s6.shooflive.cyou", "https://shooflive.net"], index: "/turkish-series/" },
-  { name: "Qisat", bases: ["https://www.qisat.tv", "https://v2.qisat.sbs", "https://v1.qisat.sbs"], index: "/turkish-series/" }
+  { name: "Krmizi", bases: ["https://v7.qrmzi.buzz", "https://v6.qrmzi.buzz", "https://v2.qrmzi.website"], index: "/all-turkish-series/" },
+  { name: "ShoofLive", bases: ["https://s6.shooflive.cyou", "https://s2.shooflive.cyou"], index: "/turkish-series/" }
 ];
 var SITE_BASES = SOURCES[0].bases;
-var MAX_INDEX_PAGES = 6;
+var MAX_INDEX_PAGES = 3;
 var UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-var MAX_SERIES_PROBES = 6;
+var MAX_SERIES_PROBES = 4;
 var MAX_SERVERS = 8;
 
 function log(key, value) {
@@ -112,6 +116,15 @@ function pathKey(url) {
   return match ? match[1] : "";
 }
 
+/* The player page and its own server links can spell one episode with
+ * different separators (`/albaplayer/ezel.S01E07` vs
+ * `/albaplayer/ezel-s01e07?serv=1`). Compare a separator-insensitive key
+ * only; the original URL is kept untouched for fetching and display.
+ */
+function serverPathKey(url) {
+  return pathKey(url).replace(/[._-]+/g, "-");
+}
+
 function requestHeaders(referer, origin, accept) {
   var headers = {
     "User-Agent": UA,
@@ -124,6 +137,8 @@ function requestHeaders(referer, origin, accept) {
 }
 
 function isChallenge(html) {
+  // This passive script also appears on complete public HTTP 200 pages.
+  // The provider reads their HTML; it never executes the injected script.
   var text = String(html || "").toLowerCase()
     .replace(/\/cdn-cgi\/challenge-platform\/scripts\/jsd\/main\.js/g, "");
   return text.indexOf("cf-chl-") >= 0 ||
@@ -133,11 +148,16 @@ function isChallenge(html) {
     text.indexOf("cloudflare ray id") >= 0;
 }
 
+/* Nuvio's fetch bridge ignores AbortSignal. Bound the complete operation,
+ * including body reads, without leaving a late rejection unobserved.
+ */
 function withDeadline(promise, ms, errorMessage) {
   var work = Promise.resolve(promise);
   if (typeof setTimeout !== "function" || typeof clearTimeout !== "function") return work;
   return new Promise(function (resolve, reject) {
     var settled = false;
+    // Desktop QuickJS drains native sleep jobs even after clearTimeout.
+    // Short ticks keep a completed request from waiting for a 50-second sleep.
     var elapsed = 0, timer;
     function tick() {
       var delay = Math.min(250, Math.max(1, ms - elapsed));
@@ -165,12 +185,85 @@ function withDeadline(promise, ms, errorMessage) {
   });
 }
 
+/* Television runtimes provide no setTimeout, so every promise deadline here
+ * becomes a no-op and a hung socket would swallow the whole result. Bound the
+ * work with counters and a wall clock that only needs Date.now(): a hard cap of
+ * requests per call, per source and per host, plus a fixed time budget.
+ */
+var REQUEST_BUDGET = null;
+var REQUEST_LIMITS = { total: 90, source: 20, host: 24 };
+/* NuvioTV's fetch bridge is synchronous: every request blocks the single
+ * QuickJS thread, so Promise.all runs requests one after another and the host
+ * discards everything after 60 seconds. SERIAL_FETCH is set when a fetch call
+ * itself takes measurable time to return; the provider then runs catalogs one
+ * by one in priority order and skips per-rendition media probes.
+ */
+var SERIAL_FETCH = false;
+// Detection runs only while the titles load, so a garbage-collection pause
+// on a slow phone cannot flip a running parallel search into serial mode.
+var SERIAL_DETECTING = true;
+var SERIAL_BUDGET_MS = 18000;
+var SERIAL_HARD_LIMIT_MS = 38000;
+var SERIAL_SOURCE_SLICE_MS = 9000;
+var SERIAL_MAX_SERVERS = 4;
+var SOURCE_DEADLINE = 0;
+// One blocked TV request can last 30 seconds. Once results exist, stop
+// starting requests that could carry the call past the host's 60 seconds.
+var SERIAL_HAS_RESULTS = false;
+var SERIAL_SAFE_START_MS = 27000;
+var PAGE_CACHE = {};
+
+function resetRequestBudget(budgetMs) {
+  REQUEST_BUDGET = { total: 0, hosts: {}, startedAt: Date.now(), deadlineAt: Date.now() + (budgetMs || 8000) };
+  SOURCE_DEADLINE = 0;
+  SERIAL_HAS_RESULTS = false;
+  SERIAL_DETECTING = true;
+  PAGE_CACHE = {};
+}
+
+function budgetAllows(url) {
+  if (!REQUEST_BUDGET) return true;
+  if (Date.now() > REQUEST_BUDGET.deadlineAt) return false;
+  if (SOURCE_DEADLINE && Date.now() > SOURCE_DEADLINE) return false;
+  if (SERIAL_FETCH && SERIAL_HAS_RESULTS && Date.now() - REQUEST_BUDGET.startedAt > SERIAL_SAFE_START_MS) return false;
+  if (REQUEST_BUDGET.total >= REQUEST_LIMITS.total) return false;
+  var host = originOf(url);
+  var used = REQUEST_BUDGET.hosts[host] || 0;
+  if (used >= REQUEST_LIMITS.host) return false;
+  REQUEST_BUDGET.total++;
+  REQUEST_BUDGET.hosts[host] = used + 1;
+  return true;
+}
+
+function budgetExpired() {
+  return !!(REQUEST_BUDGET && Date.now() > REQUEST_BUDGET.deadlineAt);
+}
+
+/* Every network call goes through here: one budget check, and detection of
+ * a blocking bridge (a non-blocking fetch returns its promise immediately).
+ */
+function netFetch(url, init, exempt) {
+  // Media probes and the 3ick session were never budgeted on parallel
+  // runtimes, where real timers bound them; serial mode counts everything.
+  if (!(exempt && !SERIAL_FETCH) && !budgetAllows(url)) return Promise.reject(new Error("budget_exceeded " + url));
+  var started = Date.now(), pending;
+  try {
+    pending = fetch(url, init);
+  } catch (error) {
+    return Promise.reject(error);
+  }
+  if (SERIAL_DETECTING && Date.now() - started > 15) SERIAL_FETCH = true;
+  return Promise.resolve(pending);
+}
+
 function fetchTextInfo(url, referer, origin, accept) {
-  var work = Promise.resolve().then(function () {
-    return fetch(url, {
-      headers: requestHeaders(referer, origin, accept),
-      skipSizeCheck: true
-    });
+  // One call may reach the same page from several paths (mirrors, search
+  // and index). Reuse the first answer instead of downloading it again.
+  var cacheKey = url + "\n" + (accept || "");
+  if (PAGE_CACHE[cacheKey]) return PAGE_CACHE[cacheKey];
+  var work = netFetch(url, {
+    headers: requestHeaders(referer, origin, accept),
+    skipSizeCheck: true
   }).then(function (response) {
     if (!response) throw new Error("http_no_response " + url);
     return response.text().then(function (body) {
@@ -183,7 +276,26 @@ function fetchTextInfo(url, referer, origin, accept) {
       };
     });
   });
-  return withDeadline(work, 6000, "http_timeout " + url);
+  var bounded = withDeadline(work, 6000, "http_timeout " + url);
+  PAGE_CACHE[cacheKey] = bounded;
+  bounded.catch(function () { delete PAGE_CACHE[cacheKey]; });
+  return bounded;
+}
+
+/* Run one search per title. With a blocking bridge the queries run one by
+ * one anyway, so stop at the first page that already names the series.
+ */
+function searchUntil(items, fetchItem, found) {
+  if (!SERIAL_FETCH) return Promise.all(items.map(fetchItem));
+  var pages = [], index = 0;
+  function next() {
+    if (index >= items.length || budgetExpired()) return Promise.resolve(pages);
+    return Promise.resolve(fetchItem(items[index++])).then(function (page) {
+      pages.push(page);
+      return page && found(page) ? pages : next();
+    });
+  }
+  return next();
 }
 
 function fetchJson(url, referer, origin) {
@@ -283,6 +395,10 @@ function fieldMatchScore(field, titles) {
     else if (normalizedField === normalize(titles[i])) best = Math.max(best, 115);
     else if (phraseContains(normalizedField, title)) best = Math.max(best, 80);
     else {
+      // Arabic catalogs often add/remove the article ("طائر" vs "الطائر") or a
+      // filler pronoun ("ما ذنب" vs "ما هو ذنب"). A multi-word alias counts as
+      // present only when all its words appear; full identity is still checked
+      // later by catalogTitleMatches.
       var tokens = title.split(" ");
       if (tokens.length >= 2) {
         var all = true;
@@ -294,6 +410,10 @@ function fieldMatchScore(field, titles) {
   return best;
 }
 
+
+// The Turkish/English original name usually survives in a site URL even when
+// the site prints a different Arabic name. One distinctive shared token is
+// enough to probe the page; the page's own heading then becomes an alias.
 function slugTitleTokenMatch(url, titles) {
   var tokens = String(url || "").toLowerCase().split(/[^a-z0-9]+/).filter(function (token) {
     return token.length >= 5;
@@ -314,6 +434,8 @@ function episodeNumber(value) {
   if (!match) match = text.match(/\bS\d{1,2}E(\d{1,4})\b/i);
   if (!match) match = text.match(/\bep(?:isode)?[\s._-]*(\d{1,4})\b/i);
   if (!match) match = text.match(/[-_\/]e(\d{1,4})(?:[\/?._-]|$)/i);
+  if (!match) match = text.match(/\b(\d{1,4})\s*[.\-]?\s*b[oö]l[üu]m\b/i);
+  if (!match) match = text.match(/\bb[oö]l[üu]m[\s._-]*(\d{1,4})\b/i);
   return match ? parseInt(match[1], 10) : NaN;
 }
 
@@ -329,6 +451,9 @@ function explicitSeasonEpisode(value) {
   var match = String(value || "").match(/\bS(\d{1,2})E(\d{1,4})\b/i);
   if (!match) match = String(value || "").match(/(?:season|الموسم)[\s._-]*(\d{1,2})[\s._-]*(?:episode|الحلقة)[\s._-]*(\d{1,4})/i);
   if (match) return { season: parseInt(match[1], 10), episode: parseInt(match[2], 10) };
+  // Arabic catalogs often label seasons with words ("الموسم الثالث الحلقة 1").
+  // Normalization maps hamza/alef and taa marbuta, so the words below are the
+  // normalized forms of both "الأول/الاول" and "الحلقة/الحلقه".
   var text = normalize(value);
   var ordinal = text.match(/الموسم\s+(الحادي عشر|الثاني عشر|الثالث عشر|الرابع عشر|الخامس عشر|السادس عشر|السابع عشر|الثامن عشر|التاسع عشر|العشرون|الاول|الثاني|الثالث|الرابع|الخامس|السادس|السابع|الثامن|التاسع|العاشر)\s*(?:الحلقه\s*)?(?:رقم\s*)?(\d{1,4})/);
   if (ordinal && ARABIC_SEASON_ORDINALS[ordinal[1]]) {
@@ -364,6 +489,8 @@ function parseTmdbAlternativeTitles(html) {
 
 function parseTmdbSeasonCounts(html, tmdbId) {
   var $ = cheerio.load(html), seasons = [], counts = {}, conflicts = {};
+  // Public season cards report the full episode count. Do not count episode
+  // links or air dates: those also include scheduled, unaired episodes.
   $(".season_wrapper .season").each(function (_, element) {
     var card = wrap($, element);
     var url = absUrl(card.find('h2 a[href*="/season/"]').first().attr("href"), TMDB_BASE);
@@ -430,9 +557,67 @@ function getTmdbHtmlMetadata(tmdbId) {
   });
 }
 
+/* Nuvio TV does not inject the TMDB key, and the website answers Cloudflare
+ * 403 to a bare fetch, so a keyless client used to resolve zero titles and
+ * return no links at all. Wikidata carries the TMDB id (P4983 series, P4947
+ * movie) with Arabic, Turkish and English labels and needs no key.
+ */
+var WIKIDATA_ENDPOINT = "https://query.wikidata.org/sparql";
+
+function wikidataTitles(tmdbId) {
+  var id = String(tmdbId || "").replace(/[^0-9]/g, "");
+  if (!id) return Promise.resolve([]);
+  function lookup(property) {
+    var query = 'SELECT ?label ?lang ?start WHERE { ?item wdt:' + property + ' "' + id +
+      '" ; rdfs:label ?label . OPTIONAL { ?item wdt:P580 ?start } BIND(lang(?label) AS ?lang) FILTER(?lang IN ("ar","tr","en")) } LIMIT 20';
+    var url = WIKIDATA_ENDPOINT + "?format=json&query=" + encodeURIComponent(query);
+    return fetchJson(url, "", "").then(function (data) {
+      var rows = data && data.results && data.results.bindings || [], found = [];
+      for (var i = 0; i < rows.length; i++) {
+        var label = rows[i] && rows[i].label && rows[i].label.value;
+        if (label) found.push(String(label));
+        // Start year lets the catalog order work when TMDB pages are blocked.
+        var start = rows[i] && rows[i].start && rows[i].start.value;
+        if (!found.year && start) found.year = parseInt(String(start).replace(/^\+/, ""), 10) || 0;
+      }
+      return found;
+    }).catch(function () { return []; });
+  }
+  return lookup("P4983").then(function (series) {
+    return series && series.length ? series : lookup("P4947");
+  });
+}
+
+function mergeTitleSources(htmlMetadata, keylessTitles) {
+  var titles = [], seen = {}, i;
+  var htmlTitles = htmlMetadata && htmlMetadata.titles || [];
+  for (i = 0; i < htmlTitles.length; i++) addTitle(titles, seen, htmlTitles[i]);
+  for (i = 0; i < (keylessTitles || []).length; i++) addTitle(titles, seen, keylessTitles[i]);
+  return {
+    titles: titles,
+    year: htmlMetadata && htmlMetadata.year || keylessTitles && keylessTitles.year || 0,
+    seasons: htmlMetadata && htmlMetadata.seasons || []
+  };
+}
+
+/* Nuvio supplies its TMDB key at runtime. Prefer JSON over the blocked website. */
 function getTmdbMetadata(tmdbId) {
   var key = typeof TMDB_API_KEY !== "undefined" ? String(TMDB_API_KEY || "").trim() : "";
-  if (!key) return getTmdbHtmlMetadata(tmdbId);
+  if (!key) {
+    // Starting the TMDB pages first also reveals a blocking fetch bridge.
+    var htmlJob = getTmdbHtmlMetadata(tmdbId);
+    if (SERIAL_FETCH) {
+      // The TMDB pages already finished one by one; the slow Wikidata query
+      // is only worth its blocking time when they gave no usable titles.
+      return htmlJob.then(function (html) {
+        if (html.titles.length >= 2 && html.year) return mergeTitleSources(html, []);
+        return wikidataTitles(tmdbId).then(function (keyless) { return mergeTitleSources(html, keyless); });
+      });
+    }
+    return Promise.all([htmlJob, wikidataTitles(tmdbId)]).then(function (parts) {
+      return mergeTitleSources(parts[0], parts[1]);
+    });
+  }
   var languages = ["ar-SA", "tr-TR", "en-US"];
   var jobs = [];
   for (var i = 0; i < languages.length; i++) {
@@ -452,11 +637,17 @@ function getTmdbMetadata(tmdbId) {
       var aliases = data.alternative_titles && data.alternative_titles.results || [];
       for (var a = 0; a < aliases.length && titles.length < 50; a++) addTitle(titles, seen, aliases[a].title);
     }
-    if (!titles.length) return getTmdbHtmlMetadata(tmdbId);
+    if (!titles.length) {
+      return Promise.all([getTmdbHtmlMetadata(tmdbId), wikidataTitles(tmdbId)]).then(function (parts) {
+        return mergeTitleSources(parts[0], parts[1]);
+      });
+    }
     return { titles: titles, year: year, seasons: seasons };
   });
 }
 
+// An owned title must be completely explained by a TMDB alias plus normal
+// catalog labels. A substring such as العهد in ولي العهد is a different show.
 function catalogTitleMatches(value, titles) {
   var text = " " + normalize(value) + " ", aliases = [];
   for (var i = 0; i < titles.length; i++) {
@@ -596,6 +787,7 @@ function verifyRankedCards(cards, titles, indexUrl) {
   return next();
 }
 
+
 function verifySeriesCardWeak(card, titles, indexUrl) {
   if (!card || !card.weak) return Promise.resolve(null);
   return fetchTextInfo(card.url, indexUrl, "").then(function (result) {
@@ -649,6 +841,8 @@ function firstSeries(jobs) {
   });
 }
 
+// Search aliases across scripts instead of assuming the first two TMDB names
+// are the names used by an Arabic or Turkish catalog.
 var CORE_SEARCH_STOPWORDS = {
   "ما": 1, "هو": 1, "هي": 1, "هم": 1, "في": 1, "من": 1, "على": 1, "عن": 1,
   "الى": 1, "مع": 1, "او": 1, "و": 1, "يا": 1, "كل": 1, "هذا": 1, "هذه": 1,
@@ -674,11 +868,13 @@ function catalogSearchTitles(metadata) {
   if (other.length > 1) add(other[1]);
   for (var a = 1; a < arabic.length; a++) add(arabic[a]);
   for (var o = 2; o < other.length; o++) add(other[o]);
+  // Some catalog searches compare accents literally, unlike identity matching.
   for (var v = 0; v < Math.min(titles.length, 4); v++) {
     var plain = String(titles[v]).replace(/[\u0625\u0623\u0622\u0671]/g, "\u0627");
     if (!/[\u0600-\u06ff]/.test(plain)) plain = normalize(plain);
     add(plain);
   }
+  // Arabic catalogs differ on the article ("طائر الرفراف" vs "الطائر الرفراف").
   var variants = 0;
   for (var v1 = 0; v1 < result.length && variants < 4; v1++) {
     var original = String(result[v1] || "");
@@ -692,6 +888,8 @@ function catalogSearchTitles(metadata) {
     add(variant.join(" "));
     variants++;
   }
+  // Distinctive words from the Arabic titles catch sites that print another
+  // Arabic broadcast name for the same show.
   var tokenAdded = 0;
   for (var t = 0; t < result.length && tokenAdded < 6; t++) {
     var titleText = String(result[t] || "");
@@ -721,11 +919,32 @@ function resolveSeries(metadata, source) {
         return verifyRankedCardsWeak(parseSeriesCards(result.html, result.url, metadata.titles, true), metadata.titles, result.url);
       });
     }
+    var searchTitles = catalogSearchTitles(metadata);
+    if (SERIAL_FETCH) {
+      // One page at a time: the index, then each name, stopping at a match.
+      // A reachable mirror without the series speaks for the whole catalog.
+      var order = [base + source.index], step = 0;
+      searchTitles.slice(0, 4).forEach(function (title) { order.push(base + "/?s=" + encodeURIComponent(title)); });
+      var serialNext = function () {
+        if (step >= order.length || budgetExpired()) return Promise.resolve(null);
+        var isIndex = step === 0, url = order[step++];
+        return fetchTextInfo(url, base + "/", "").then(function (page) {
+          if (isIndex) firstIndex = page;
+          return verify(page);
+        }).catch(function () { return null; }).then(function (series) { return series || serialNext(); });
+      };
+      return serialNext().then(function (series) {
+        if (series) return series;
+        logFailure(firstIndex ? "base_no_match" : "base_unreachable", base);
+        source.reachable = !!firstIndex;
+        return firstIndex ? null : nextBase();
+      });
+    }
     var jobs = [fetchTextInfo(base + source.index, base + "/", "").then(function (page) {
       firstIndex = page;
       return verify(page);
     })];
-    var searchTitles = catalogSearchTitles(metadata);
+    // Start the Arabic, original and translated names together with the index.
     searchTitles.slice(0, 3).forEach(function (title) {
       jobs.push(fetchTextInfo(base + "/?s=" + encodeURIComponent(title), base + "/", "").then(verify));
     });
@@ -744,11 +963,22 @@ function resolveSeries(metadata, source) {
       });
       remaining.push(nextIndex(firstIndex ? nextIndexPage(firstIndex.html, firstIndex.url, source.index) : "", 1));
       return firstSeries(remaining);
-    }).then(function (series) { return series || nextBase(); });
+    }).then(function (series) {
+      if (series) return series;
+      // A mirror that never served its index is unreachable; one that answered
+      // without this series is reachable but empty for it. Both are named so a
+      // dead host is not guessed from the total duration.
+      logFailure(firstIndex ? "base_no_match" : "base_unreachable", base);
+      return nextBase();
+    });
   }
   return nextBase();
 }
 
+/* A site can label the same episode S2E1 or continuous episode 17. Only
+ * derive that equivalence from this series' finale or agreeing season counts.
+ * Never add a season offset twice when the caller already sends episode 17.
+ */
 function siteEpisodeRequests(series, metadata, season, episode) {
   if (!(season > 0 && episode > 0)) return [];
   if (season === 1) return [{ season: season, episode: episode }];
@@ -775,6 +1005,8 @@ function siteEpisodeRequests(series, metadata, season, episode) {
   }
   var boundary = endings[season - 2] || 0;
   if (!complete) offset = boundary;
+  // Dubbed cuts often split one original episode into several parts. Original
+  // season counts cannot establish a mapping for those independent cuts.
   var dubbed = /مدبلج/.test(normalize(series.heading || $("h1").first().text()));
   if (!offset || (boundary && boundary !== offset) || dubbed) {
     return explicitEpisodes[episode] ? [{ season: season, episode: episode }] : [];
@@ -825,7 +1057,17 @@ function findExactEpisode(series, wantedSeason, wantedEpisode) {
       anchor.find("img").first().attr("alt") || "",
       url
     ].join(" ");
-    if (episodeNumber(identity) !== wantedEpisode) return;
+    var number = episodeNumber(identity);
+    if (!number) {
+      var label = anchor.find(".episodeNum").first().text() || "";
+      var labelMatch = label.match(/(\d{1,4})/);
+      if (labelMatch) number = parseInt(labelMatch[1], 10);
+    }
+    if (!number) {
+      var tail = pathKey(url).match(/(?:-|_|\/)(\d{1,4})$/);
+      if (tail) number = parseInt(tail[1], 10);
+    }
+    if (number !== wantedEpisode) return;
     var explicit = explicitSeasonEpisode(identity);
     if (explicit && explicit.season !== wantedSeason) return;
     seen[urlKey(url)] = true;
@@ -839,8 +1081,70 @@ function findExactEpisode(series, wantedSeason, wantedEpisode) {
       if (matches[i].explicit && matches[i].explicit.season === wantedSeason) seasonMatches.push(matches[i]);
     }
     if (seasonMatches.length === 1) return seasonMatches[0];
+    if (wantedSeason === 1) {
+      var tailMatches = [];
+      for (var u = 0; u < matches.length; u++) {
+        var tail = pathKey(matches[u].url).match(/(?:-|_)(\d{1,4})$/);
+        if (tail && parseInt(tail[1], 10) === wantedEpisode) tailMatches.push(matches[u]);
+      }
+      if (tailMatches.length === 1) return tailMatches[0];
+    }
   }
   return null;
+}
+
+function findEpisodeViaSearch(series, metadata, request) {
+  var season = request.season, episode = request.episode, origin = originOf(series.url);
+  if (!origin) return Promise.resolve(null);
+  var headings = [], seenHeading = {};
+  function addHeading(value) {
+    var title = String(value || "").replace(/\s+/g, " ").trim();
+    if (!title || seenHeading[title]) return;
+    seenHeading[title] = true; headings.push(title);
+  }
+  addHeading(series.heading);
+  var titles = metadata && metadata.titles || [];
+  for (var t = 0; t < titles.length && headings.length < 3; t++) addHeading(titles[t]);
+  var queries = [], seenQuery = {};
+  for (var h = 0; h < headings.length; h++) {
+    var variants = [headings[h] + " الحلقة " + episode, headings[h] + " " + episode + ". Bölüm"];
+    for (var v = 0; v < variants.length; v++) {
+      if (!seenQuery[variants[v]]) { seenQuery[variants[v]] = true; queries.push(variants[v]); }
+    }
+  }
+  return Promise.all(queries.slice(0, 3).map(function (query) {
+    return fetchTextInfo(origin + "/?s=" + encodeURIComponent(query), series.url, "")
+      .catch(function () { return null; });
+  })).then(function (pages) {
+    var candidates = [], seenUrl = {};
+    for (var p = 0; p < pages.length; p++) {
+      if (!pages[p]) continue;
+      var $ = cheerio.load(pages[p].html);
+      $('a[href*="/episode/"]').each(function (_, element) {
+        if (candidates.length >= 2) return;
+        var anchor = wrap($, element), url = absUrl(anchor.attr("href"), pages[p].url);
+        if (!url || originOf(url) !== origin || seenUrl[urlKey(url)]) return;
+        var identity = [anchor.attr("title") || "", anchor.find(".title").first().text() || "", url].join(" ");
+        var explicit = explicitSeasonEpisode(identity);
+        if (explicit && explicit.season !== season) return;
+        var number = episodeNumber(identity);
+        if (!number) {
+          var tail = pathKey(url).match(/(?:-|_|\/)(\d{1,4})$/);
+          if (tail) number = parseInt(tail[1], 10);
+        }
+        if (number !== episode) return;
+        seenUrl[urlKey(url)] = true;
+        candidates.push({ url: url });
+      });
+    }
+    var index = 0;
+    function next() {
+      if (index >= candidates.length) return Promise.resolve(null);
+      return verifyEpisodePage(series, candidates[index++], season, episode, request)
+        .then(function (verified) { return verified || next(); });
+    }
+    return next();
+  }).catch(function () { return null; });
 }
 
 function anaPlayerAllowed(url) {
@@ -868,7 +1172,8 @@ function verifyEpisodePage(series, episodeCandidate, wantedSeason, wantedEpisode
 
     var seriesLink = $("h2 a[href*=\"/series/\"]").first();
     var linkedSeriesUrl = absUrl(seriesLink.attr("href"), result.url);
-    if (!linkedSeriesUrl || urlKey(linkedSeriesUrl) !== urlKey(series.url)) {
+    var linkedKey = urlKey(linkedSeriesUrl), seriesKey = urlKey(series.url);
+    if (!linkedKey || (linkedKey !== seriesKey && linkedKey.indexOf(seriesKey + "/season/") !== 0)) {
       logFailure("episode_identity_mismatch", "series");
       return null;
     }
@@ -951,27 +1256,50 @@ function qualityRank(quality) {
 function mediaTypeFromUrl(url) {
   if (/\.m3u8(?:[?#]|$)/i.test(url)) return "m3u8";
   if (/\.mp4(?:[?#]|$)/i.test(url)) return "mp4";
+  // Public media endpoints may declare their MIME type in the query instead
+  // of a filename, for example a page-owned /videoplayback?mime=video%2Fmp4.
   var decoded = String(url || "");
   try { decoded = decodeURIComponent(decoded); } catch (_) {}
   if (/^https?:\/\//i.test(decoded) && /[?&]mime=video\/mp4(?:&|$)/i.test(decoded)) return "mp4";
   return "";
 }
 
+/* A few media hosts answer 403 when a player attaches a Referer, while the
+ * bare request returns the file. Nuvio TV forwards stream headers to ExoPlayer,
+ * so binding a page referer here breaks playback on television even though the
+ * desktop client ignores it. Strip the page headers for those hosts only.
+ */
+var REFERER_SENSITIVE_HOSTS = ["grzcdn.com", "mwdy.club"];
+function mediaReferer(url, referer) {
+  var host = originOf(url).replace(/^https?:\/\//, "").toLowerCase();
+  for (var i = 0; i < REFERER_SENSITIVE_HOSTS.length; i++) {
+    var known = REFERER_SENSITIVE_HOSTS[i];
+    if (host === known || host.slice(-(known.length + 1)) === "." + known) return "";
+  }
+  return referer;
+}
+function mediaPlaybackHeaders(url, referer) {
+  var safe = mediaReferer(url, referer);
+  return requestHeaders(safe, safe ? originOf(safe) : "", "*/*");
+}
+
 function playbackHeaders(referer) {
+  // These CDNs also check Accept-Language. Forward the same request profile
+  // used during extraction instead of dropping it when handing off to Nuvio.
   return requestHeaders(referer, originOf(referer), "*/*");
 }
 
 function streamObject(url, referer, quality, serverName) {
   var resolvedQuality = quality || qualityFromText(url);
   var label = String(serverName || "Server").replace(/\s+/g, " ").trim();
-  var headers = playbackHeaders(referer);
+  var headers = mediaPlaybackHeaders(url, referer);
 
   var stream = {
     name: "Krmizi • " + label,
     title: "Krmizi • " + label + (resolvedQuality ? " • " + resolvedQuality : ""),
     url: url,
     provider: "Krmizi",
-    language: "🇮🇶",
+    language: "ar",
     headers: headers
   };
   if (resolvedQuality) stream.quality = resolvedQuality;
@@ -1012,6 +1340,7 @@ function unescapePackedString(value) {
     .replace(/\\t/g, "\t");
 }
 
+/* Dean Edwards P.A.C.K.E.R. decoding without eval or executing page code. */
 function unpackDeanEdwards(source) {
   var text = String(source || "");
   var pattern = /eval\(function\(p,a,c,k,e,d\)\{[\s\S]*?\}\('((?:\\.|[^'])*)',(\d+),(\d+),'((?:\\.|[^'])*)'\.split\('\|'\)\)\)/g;
@@ -1070,6 +1399,9 @@ function mediaEntriesFromHtml(html) {
 
 function canonicalEmbedUrl(url) {
   var value = cleanUrlValue(url);
+  // Current, page-owned AlbaPlayer entries corroborate these host migrations
+  // with the same opaque embed IDs. Preserve the ID; never invent a player or
+  // episode URL. Media still passes the normal playlist/segment validation.
   var match = value.match(/^https?:\/\/(?:www\.)?(v\.albrq\.news|anaturk\.cc|vidoba\.cc|vidspeed\.cc)(\/embed-[a-z0-9]{8,24}\.html)([?#].*)?$/i);
   if (!match) return value;
   var hosts = {
@@ -1105,12 +1437,12 @@ function collectAnaServers(html, playerUrl) {
   var servers = [];
   var seen = {};
   var playerOrigin = originOf(playerUrl);
-  var playerPath = pathKey(playerUrl);
+  var playerPath = serverPathKey(playerUrl);
 
   $('a.aplr-link[href*="?serv="], a[href*="?serv="]').each(function (_, element) {
     var anchor = wrap($, element);
     var url = absUrl(anchor.attr("href"), playerUrl);
-    if (!url || originOf(url) !== playerOrigin || pathKey(url) !== playerPath || seen[url]) return;
+    if (!url || originOf(url) !== playerOrigin || serverPathKey(url) !== playerPath || seen[url]) return;
     var servMatch = url.match(/[?&]serv=(\d+)/i);
     if (!servMatch) return;
     seen[url] = true;
@@ -1128,12 +1460,13 @@ function responseHeader(response, name) {
     String(response.headers.get(name) || "") : "";
 }
 
+/* A master playlist alone is not a playback check. Probe the media endpoint
+ * with the same headers the player receives. Never download a whole MP4 here.
+ */
 function probeMediaFile(url, referer, isMp4) {
-  var headers = playbackHeaders(referer);
+  var headers = mediaPlaybackHeaders(url, referer);
   if (!isMp4) headers.Range = "bytes=0-511";
-  var work = Promise.resolve().then(function () {
-    return fetch(url, { method: isMp4 ? "HEAD" : "GET", headers: headers, skipSizeCheck: true });
-  })
+  var work = netFetch(url, { method: isMp4 ? "HEAD" : "GET", headers: headers, skipSizeCheck: true }, true)
     .then(function (response) {
       if (!response || !response.ok) return false;
       var type = responseHeader(response, "content-type").toLowerCase();
@@ -1141,6 +1474,8 @@ function probeMediaFile(url, referer, isMp4) {
       var length = responseHeader(response, "content-length");
       if (length && parseInt(length, 10) === 0) return false;
       if (/^(?:video|audio)\//.test(type) || /application\/(?:octet-stream|mp2t|mp4)/.test(type)) return true;
+      // Old runtimes may omit response headers. A bounded HLS segment can
+      // still be checked by its MPEG-TS/fMP4 signature when bytes are exposed.
       if (!isMp4 && typeof response.arrayBuffer === "function") {
         return response.arrayBuffer().then(function (buffer) {
           var bytes = new Uint8Array(buffer);
@@ -1176,7 +1511,8 @@ function validateMediaPlaylist(result, referer) {
 }
 
 function readMediaPlaylist(url, referer) {
-  return fetchTextInfo(url, referer, originOf(referer),
+  var safe = mediaReferer(url, referer);
+  return fetchTextInfo(url, safe, safe ? originOf(safe) : "",
     "application/vnd.apple.mpegurl,application/x-mpegURL,text/plain,*/*")
     .then(function (result) {
       return validateMediaPlaylist(result, referer).then(function (valid) { return valid ? result : null; });
@@ -1194,13 +1530,33 @@ function addMediaEntry(entry, referer, serverName, streams, seenStreams) {
     streams.push(streamObject(mediaUrl, referer, quality, serverName));
   }
   if (!/\.m3u8(?:[?#]|$)/i.test(url)) {
+    // A blocking bridge pays every probe in full; the player's own embed
+    // page already handed out this file, so trust it there.
+    if (SERIAL_FETCH) { add(url, declaredQuality); return Promise.resolve(); }
     return probeMediaFile(url, referer, true).then(function (valid) { if (valid) add(url, declaredQuality); });
   }
-  return fetchTextInfo(url, referer, originOf(referer),
+  var safe = mediaReferer(url, referer);
+  return fetchTextInfo(url, safe, safe ? originOf(safe) : "",
     "application/vnd.apple.mpegurl,application/x-mpegURL,text/plain,*/*")
     .then(function (result) {
       if (!isHlsPlaylistText(result.html)) return;
       var variants = parseHlsMaster(result.html, result.url);
+      if (SERIAL_FETCH) {
+        // The live master answered with real renditions. Reading each
+        // rendition and one segment costs two blocking requests per quality.
+        if (!variants.length) {
+          if (/#EXTINF:/i.test(result.html)) add(result.url, declaredQuality);
+          return;
+        }
+        if (/#EXT-X-MEDIA:[^\n]*TYPE=AUDIO[^\n]*URI="/i.test(result.html)) {
+          var top = "";
+          for (var v = 0; v < variants.length; v++) if (qualityRank(variants[v].quality) > qualityRank(top)) top = variants[v].quality;
+          add(result.url, top);
+          return;
+        }
+        for (var w = 0; w < variants.length; w++) add(variants[w].url, variants[w].quality);
+        return;
+      }
       if (!variants.length) {
         return validateMediaPlaylist(result, referer).then(function (valid) { if (valid) add(result.url, declaredQuality); });
       }
@@ -1210,11 +1566,18 @@ function addMediaEntry(entry, referer, serverName, streams, seenStreams) {
         });
       });
       return Promise.all(jobs).then(function (verified) {
+        // Keep alternate audio attached. Only return its master if every
+        // advertised rendition and the audio playlist passed their probes.
         var audio = result.html.match(/#EXT-X-MEDIA:[^\n]*TYPE=AUDIO[^\n]*URI="([^"]+)"/i);
         if (audio) {
           for (var a = 0; a < verified.length; a++) if (!verified[a]) return;
           return readMediaPlaylist(absUrl(audio[1], result.url), referer).then(function (media) {
-            if (media) add(result.url, "");
+            if (!media) return;
+            var best = "";
+            for (var q = 0; q < verified.length; q++) {
+              if (qualityRank(verified[q].quality) > qualityRank(best)) best = verified[q].quality;
+            }
+            add(result.url, best);
           });
         }
         for (var i = 0; i < verified.length; i++) if (verified[i]) add(verified[i].url, verified[i].quality);
@@ -1261,6 +1624,11 @@ function resolveEmbedTarget(target, expected, streams, seenStreams) {
   if (dailymotionId(url)) {
     return resolveDailymotion(url, target.referer, target.label, streams, seenStreams);
   }
+  if (target.inlineEntries && target.inlineEntries.length) {
+    return Promise.all(target.inlineEntries.map(function (entry) {
+      return addMediaEntry(entry, target.url, target.label, streams, seenStreams);
+    }));
+  }
   if (!supportedDirectEmbed(url)) return Promise.resolve();
 
   return fetchTextInfo(url, target.referer, originOf(target.referer)).then(function (result) {
@@ -1298,10 +1666,18 @@ function resolveAnaPlayer(playerUrl, episodeUrl, wantedSeason, wantedEpisode, id
       var fallbackEmbed = primaryServerEmbed(player.html, player.url);
       if (fallbackEmbed) {
         servers.push({ url: player.url, label: "Main", inlineEmbed: fallbackEmbed });
+      } else {
+        var playerEntries = mediaEntriesFromHtml(player.html);
+        if (playerEntries.length) {
+          return Promise.all(playerEntries.map(function (entry) {
+            return addMediaEntry(entry, player.url, "Main", streams, seenStreams);
+          })).then(function () { return streams; });
+        }
       }
     }
 
     var serverJobs = [];
+    if (SERIAL_FETCH && servers.length > SERIAL_MAX_SERVERS) servers = servers.slice(0, SERIAL_MAX_SERVERS);
     for (var i = 0; i < servers.length; i++) {
       (function (server) {
         if (server.inlineEmbed) {
@@ -1315,8 +1691,10 @@ function resolveAnaPlayer(playerUrl, episodeUrl, wantedSeason, wantedEpisode, id
         serverJobs.push(
           fetchTextInfo(server.url, player.url, originOf(player.url)).then(function (serverPage) {
             var embed = primaryServerEmbed(serverPage.html, serverPage.url);
-            if (!embed) return null;
-            return { url: embed, label: server.label, referer: serverPage.url };
+            if (embed) return { url: embed, label: server.label, referer: serverPage.url };
+            var entries = mediaEntriesFromHtml(serverPage.html);
+            if (!entries.length) return null;
+            return { url: serverPage.url, label: server.label, referer: serverPage.url, inlineEntries: entries };
           }).catch(function () { return null; })
         );
       })(servers[i]);
@@ -1347,6 +1725,7 @@ function resolveAnaPlayer(playerUrl, episodeUrl, wantedSeason, wantedEpisode, id
     return [];
   });
 }
+
 
 function sameOriginEmbedAllowed(url, pageUrl) {
   return !!url && !!pageUrl && originOf(url) === originOf(pageUrl) && /\/(?:embed|player|watch)\//i.test(pathKey(url));
@@ -1421,10 +1800,281 @@ function sortStreams(streams) {
   });
 }
 
+function streamCatalogOrder() {
+  var list = SOURCES.concat(typeof EXTRA_SOURCES !== "undefined" ? EXTRA_SOURCES : []), order = {};
+  for (var i = 0; i < list.length; i++) order[list[i].name] = i;
+  return order;
+}
+
+function dedupeStreams(streams) {
+  // Krmizi, 3skNews and ShoofLive (and Qeseh/Qesset) publish the same player
+  // path with a different token. One playback URL is enough: keep its best
+  // labelled copy and the combined catalog names. A real path difference is
+  // never merged.
+  var list = streams || [], order = [], byKey = {}, labels = {}, catalog = streamCatalogOrder();
+  for (var i = 0; i < list.length; i++) {
+    var stream = list[i];
+    if (!stream || !stream.url) continue;
+    var key = pathKey(stream.url) || urlKey(stream.url);
+    if (!key) continue;
+    var current = byKey[key];
+    if (!current) {
+      byKey[key] = stream;
+      labels[key] = [];
+      order.push(key);
+    } else if (qualityRank(stream.quality || "") > qualityRank(current.quality || "")) {
+      byKey[key] = stream;
+    }
+    var label = String(stream.provider || "").trim();
+    if (label && labels[key].indexOf(label) === -1) labels[key].push(label);
+  }
+  for (var o = 0; o < order.length; o++) {
+    var names = labels[order[o]];
+    if (names && names.length > 1) {
+      // Declaration order, not resolution order, so a merged label is stable.
+      names.sort(function (left, right) {
+        var leftRank = catalog.hasOwnProperty(left) ? catalog[left] : 999;
+        var rightRank = catalog.hasOwnProperty(right) ? catalog[right] : 999;
+        return leftRank - rightRank;
+      });
+    }
+  }
+  var merged = [];
+  for (var k = 0; k < order.length; k++) {
+    var kept = byKey[order[k]], names = labels[order[k]];
+    if (names && names.length > 1) {
+      var joined = names.join(" · ");
+      kept.name = joined;
+      kept.title = joined + (kept.quality ? " • " + kept.quality : "");
+    }
+    merged.push(kept);
+  }
+  return merged;
+}
+
 function arabicOnlyStreams(streams) {
+  // Arabic translation is a hard requirement for this provider. Original
+  // Turkish catalogs are not registered; this guard also keeps a future
+  // non-Arabic stream from reaching Nuvio.
   return (streams || []).filter(function (stream) {
-    var lang = String(stream && stream.language || "").toLowerCase();
-    return lang === "ar" || lang === "🇮🇶";
+    return String(stream && stream.language || "").toLowerCase() === "ar";
+  });
+}
+
+// BEGIN EXTRA SOURCE ADAPTERS
+/* Additional catalog adapters. Concatenate into krmizi.js: no extra runtime require.
+ * These are separately searched catalogs, not a claim of independent ownership.
+ * A source contributes only episode-owned, identity-checked, validated media.
+ */
+// Arabic-translated catalogs only. Original-Turkish catalogs (NOW, DDizi,
+// TVDiziler) were removed in 0.15.0 because they cannot provide Arabic
+// translation; this provider returns Arabic-tagged streams only.
+var EXTRA_SOURCES = [
+  { name: "3skNews", bases: ["https://3sk.live"], strategy: "extra", language: "ar", profile: "archive" },
+  { name: "Qeseh", bases: ["https://wwv.qeseh.com"], strategy: "extra", search: "qeseh", language: "ar", profile: "fast" },
+  { name: "FaselHD", bases: ["https://faselhd.watch"], strategy: "extra", search: "faselhd", language: "ar", profile: "archive" },
+  { name: "Dailymotion", bases: ["https://www.dailymotion.com"], strategy: "extra", search: "dailymotion", language: "ar", profile: "archive" },
+  { name: "3ick", bases: ["https://ww4.3ick.club"], strategy: "extra", search: "3ick", language: "ar", profile: "fast" }
+];
+
+// The catalog prints its next numbered mirror whether or not that host
+// resolves. Every candidate path is therefore anchored on the live mirror.
+var THREEICK_LIVE_MIRROR = "https://ww4.3ick.club";
+
+function threeickCatalogAllowed(url) {
+  return /^https:\/\/ww\d+\.3ick\.club$/i.test(originOf(url));
+}
+
+function threeickLiveUrl(url) {
+  if (!threeickCatalogAllowed(url)) return "";
+  var origin = originOf(url);
+  if (origin === THREEICK_LIVE_MIRROR) return "";
+  return THREEICK_LIVE_MIRROR + url.substring(origin.length);
+}
+
+function threeickOwnedUrl(value, pageUrl) {
+  var url = absUrl(value, pageUrl);
+  if (!url || !threeickCatalogAllowed(url) || !threeickCatalogAllowed(pageUrl)) return "";
+  // Ownership is unchanged: the link must be a numbered catalog host with a
+  // page-owned path. A non-live numbered host is answered by the live mirror.
+  var origin = originOf(pageUrl);
+  return (origin === THREEICK_LIVE_MIRROR ? origin : THREEICK_LIVE_MIRROR) + url.substring(originOf(url).length);
+}
+
+function threeickSession() {
+  var cookies = {};
+  function attempt(url, referer, redirects) {
+    var origin = originOf(url);
+    var headers = requestHeaders(referer, "");
+    if (cookies[origin]) headers.Cookie = cookies[origin];
+    var work = netFetch(url,{headers:headers,redirect:"manual",skipSizeCheck:true},true).then(function(response) {
+      if (!response) throw new Error("3ick_no_response");
+      var location = response.headers && response.headers.get("location");
+      if (response.status >= 300 && response.status < 400 && location) {
+        var next = absUrl(location,url);
+        if (!threeickCatalogAllowed(next) || (redirects || 0) >= 3) throw new Error("3ick_unowned_redirect");
+        return get(next,referer,(redirects || 0) + 1);
+      }
+      var finalUrl = response.url || url;
+      if (!response.ok || !threeickCatalogAllowed(finalUrl)) throw new Error("3ick_http_or_origin");
+      var setCookie = response.headers && response.headers.get("set-cookie");
+      // An ordinary catalog session, never copied to media/player hosts or a
+      // different numbered mirror; missing cookies simply fail the watch page.
+      var match = String(setCookie || "").match(/(?:^|[,;]\s*)PHPSESSID=([A-Za-z0-9,-]{1,128})(?:;|$)/);
+      if (match) cookies[originOf(finalUrl)] = "PHPSESSID=" + match[1];
+      return response.text().then(function(html) {
+        if (isChallenge(html)) throw new Error("3ick_challenge");
+        return {html:String(html || ""),url:finalUrl,status:response.status};
+      });
+    });
+    return withDeadline(work,6000,"3ick_catalog_timeout");
+  }
+  function get(url, referer, redirects) {
+    var origin = originOf(url), seed = origin === "https://3iskk.xyz";
+    if (!threeickCatalogAllowed(url) && !seed) return Promise.reject(new Error("3ick_unowned_catalog"));
+    var work = attempt(url, referer, redirects);
+    // A numbered mirror can stop resolving (DNS/TLS) while the catalog keeps
+    // printing it. The same path is retried once on the live mirror.
+    return withDeadline(work.catch(function (error) {
+      var live = threeickLiveUrl(url);
+      if (!live) throw error;
+      logFailure("3ick_mirror_retry", origin + " -> " + THREEICK_LIVE_MIRROR);
+      return attempt(live, referer, redirects);
+    }),6000,"3ick_catalog_timeout");
+  }
+  return {get:get};
+}
+
+function threeickTitleMatches(html, metadata) {
+  var $ = cheerio.load(html), heading = $("h1").first().text() || "";
+  if (!heading || /مدبلج|mudblij/i.test(heading)) return false;
+  // This catalog's own suffix is structural branding, not a title alias.
+  heading = heading.replace(/\s+(?:الاصلي|الأصلي|الاصلية|الأصلية)\s*(?:HD)?\s*$/i,"");
+  return typeof catalogTitleMatches === "function" && catalogTitleMatches(heading,metadata.titles);
+}
+
+function threeickLinks(page, metadata, requests, verifiedSeries) {
+  var $ = cheerio.load(page.html), series = [], episodes = [], seen = {};
+  $("a[href]").each(function(_,element) {
+    var a = wrap($,element), url = threeickOwnedUrl(a.attr("href"),page.url), identity = extraAnchorIdentity(a);
+    if (!url || seen[url] || /mudblij|مدبلج|اعلان|إعلان|trailer|fragman/i.test(url + " " + identity)) return;
+    if (/\/watch\/tvshows\//i.test(url) && fieldMatchScore(identity + " " + url,metadata.titles) >= 80) {
+      seen[url] = true; series.push(url); return;
+    }
+    if (!/\/watch\/episodes\/[^/?]+\/?$/i.test(url)) return;
+    var request = extraRequestMatch(identity + " " + url,requests);
+    if (!request || (!verifiedSeries && fieldMatchScore(identity,metadata.titles) < 80)) return;
+    seen[url] = true; episodes.push({url:url,request:request});
+  });
+  return {series:series.slice(0,3),episodes:episodes.slice(0,4)};
+}
+
+function threeickResolveEpisode(candidate, metadata, requests, session, referer) {
+  return session.get(candidate.url,referer).then(function(page) {
+    var request = extraRequestMatch(extraPageIdentity(page.html) + " " + page.url,requests);
+    if (!request || !threeickTitleMatches(page.html,metadata)) return [];
+    var $ = cheerio.load(page.html), watch = "";
+    $("a[href]").each(function(_,element) {
+      var url = threeickOwnedUrl(wrap($,element).attr("href"),page.url);
+      if (/\/see\/$/.test(url) && url.replace(/see\/$/,"") === page.url.replace(/\/?$/,"/")) watch = url;
+    });
+    if (!watch) return [];
+    return session.get(watch,page.url).then(function(player) {
+      if (!/\/see\/$/.test(player.url) || !threeickTitleMatches(player.html,metadata) || !extraRequestMatch(extraPageIdentity(player.html) + " " + player.url,requests)) return [];
+      var $ = cheerio.load(player.html), targets = [], seen = {};
+      function add(url) {if(url && !seen[url]){seen[url]=true;targets.push({url:url,referer:player.url,label:"Arabic"});}}
+      var iframe = threeickOwnedUrl($("#iframe_player").first().attr("src"),player.url);
+      if (!/\/embed\/\d+\/\d+\/2\/$/.test(iframe)) return [];
+      add(iframe);
+      $("#player_servers [data-post][data-nume][data-type]").each(function(_,element) {
+        var item = wrap($,element), post = item.attr("data-post"), num = item.attr("data-nume");
+        if (item.attr("data-type") === "tv" && /^\d+$/.test(post) && /^\d+$/.test(num)) add(originOf(player.url) + "/embed/" + num + "/" + post + "/2/");
+      });
+      return Promise.all(targets.slice(0,4).map(function(target) {
+        return session.get(target.url,target.referer).then(function(wrapper) {
+          var owned = extraOwnedPlayerTargets(wrapper.html,wrapper.url).filter(function(child) {return supportedDirectEmbed(child.url);});
+          return Promise.all(owned.map(function(child) {return extraResolveOwnedPlayer(child,request,0);})).then(function(parts) {
+            var result=[];for(var i=0;i<parts.length;i++)result=result.concat(parts[i]);return result;
+          });
+        }).catch(function(){return [];});
+      })).then(function(parts) {var result=[];for(var i=0;i<parts.length;i++)result=result.concat(parts[i]);return result;});
+    });
+  }).catch(function(error) {logFailure("3ick_episode_failed",errorMessage(error));return [];});
+}
+
+function resolve3ickSource(metadata, source, requests) {
+  var session = threeickSession(), index = 0, seenEpisodes = {};
+  function nextBase() {
+    if (index >= source.bases.length) return Promise.resolve([]);
+    return session.get(source.bases[index++] + "/","").then(function(home) {
+      var titles = extraQueryTitles(metadata);
+      function scan(page, verified, scanMeta) {
+        var effective = scanMeta || metadata;
+        var links = threeickLinks(page,effective,requests,verified);
+        var jobs = links.episodes.filter(function(candidate){if(seenEpisodes[candidate.url])return false;seenEpisodes[candidate.url]=true;return true;}).map(function(candidate){return threeickResolveEpisode(candidate,effective,requests,session,page.url);});
+        if (!verified) jobs = jobs.concat(links.series.map(function(url) {
+          return session.get(url,page.url).then(function(series) {return threeickTitleMatches(series.html,effective) ? scan(series,true,effective) : [];}).catch(function(){return [];});
+        }));
+        return Promise.all(jobs).then(function(parts) {var result=[];for(var i=0;i<parts.length;i++)result=result.concat(parts[i]);return result;});
+      }
+      function flatten(parts){var result=[];for(var i=0;i<parts.length;i++)result=result.concat(parts[i]);return result;}
+      // Queries containing apostrophes are rejected by the site (HTTP 403).
+      function searchUrl(title){return originOf(home.url) + "/?s=" + encodeURIComponent(String(title).replace(/['\u2019]/g," "));}
+      function catalogFallback() {
+        var origin = originOf(home.url), jobs = [], page;
+        for (page = 1; page <= 4; page++) {
+          var pageUrl = page === 1 ? origin + "/w-srs/" : origin + "/w-srs/page/" + page + "/";
+          jobs.push(session.get(pageUrl, home.url).catch(function () { return null; }));
+        }
+        return Promise.all(jobs).then(function (pages) {
+          var strong = [], weak = [], seen = {};
+          for (var p = 0; p < pages.length; p++) {
+            if (!pages[p]) continue;
+            var $ = cheerio.load(pages[p].html);
+            $("a[href]").each(function (_, element) {
+              var a = wrap($, element), url = threeickOwnedUrl(a.attr("href"), pages[p].url);
+              if (!url || !/\/watch\/tvshows\//i.test(url)) return;
+              var identity = extraAnchorIdentity(a);
+              if (/mudblij|\u0645\u062f\u0628\u0644\u062c/i.test(url + " " + identity)) return;
+              var key = extraUrlKey(url);
+              if (seen[key]) return;
+              if (fieldMatchScore(identity + " " + url, metadata.titles) >= 80) {
+                seen[key] = true; strong.push({ url: url, weak: false });
+              } else if (extraSlugAlias(url, metadata.titles)) {
+                seen[key] = true; weak.push({ url: url, weak: true });
+              }
+            });
+          }
+          var candidates = strong.slice(0, 2).concat(weak.slice(0, 2));
+          return Promise.all(candidates.map(function (candidate) {
+            return session.get(candidate.url, home.url).then(function (seriesPage) {
+              var heading = cheerio.load(seriesPage.html)("h1").first().text() || "";
+              if (candidate.weak) {
+                if (!heading) return [];
+                return scan(seriesPage, true, { titles: metadata.titles.concat([heading]), seasons: metadata.seasons });
+              }
+              if (!threeickTitleMatches(seriesPage.html, metadata)) return [];
+              return scan(seriesPage, true, metadata);
+            }).catch(function () { return []; });
+          })).then(flatten);
+        });
+      }
+      return searchUntil(titles.slice(0,8), function(title) {
+        return session.get(searchUrl(title),home.url).then(function(page){return scan(page,false);}).catch(function(){return [];});
+      }, function(streams) {return streams.length > 0;}).then(function(parts) {
+        var result=flatten(parts);
+        if (result.length) return result;
+        return catalogFallback();
+      });
+    }).catch(function(error){logFailure("3ick_catalog_failed",errorMessage(error));return [];}).then(function(streams){return streams.length ? streams : nextBase();});
+  }
+  return nextBase().then(function(streams) {
+    var result=[],seen={};
+    for(var i=0;i<streams.length;i++)if(!seen[streams[i].url]) {
+      seen[streams[i].url]=true;streams[i].name=String(streams[i].name || "Krmizi").replace(/^Krmizi/,"3ick");
+      streams[i].title=String(streams[i].title || "Krmizi").replace(/^Krmizi/,"3ick");streams[i].provider="3ick";streams[i].language="ar";result.push(streams[i]);
+    }
+    return result;
   });
 }
 
@@ -1468,6 +2118,7 @@ function extraCatalogLinks(html, pageUrl, metadata, requests, seriesVerified) {
     if (/اعلان|إعلان|تريلر|trailer|fragman/i.test(identity)) return;
     var score = fieldMatchScore(identity, metadata.titles);
     var request = extraRequestMatch(identity, requests);
+    // Navigation/category links are never treated as playable episode pages.
     if (!request && !/\/(?:series|tvshows|dizi|diziler)\/|\/category\.php\?cat=/i.test(url)) return;
     if (score < 80 && !(seriesVerified && request)) return;
     seen[extraUrlKey(url)] = true;
@@ -1508,6 +2159,7 @@ function extraOwnedPlayerTargets(html, pageUrl) {
   function add(value) {
     var url = absUrl(value, pageUrl);
     if (!url || seen[url]) return;
+    // Only the episode's player container or known public player hosts are used.
     var ownEmbed = originOf(url) === originOf(pageUrl) && /\/(?:embed|player|vid\/ply)\//i.test(url);
     if (!ownEmbed && !extraWrapperAllowed(url) && !anaPlayerAllowed(url) && !directMedia(url) && !supportedDirectEmbed(url) && !dailymotionId(url)) return;
     seen[url] = true;
@@ -1581,6 +2233,8 @@ function extraSearchRequests(metadata, source, base, requests) {
     seen[title] = true; queries.push(title);
   }
   for (var i = 0; i < titles.length; i++) {
+    // The site's own PHP search has no series index API. A narrow episode
+    // query avoids losing early episodes behind many search-result pages.
     if (source.search === "php" && /[\u0600-\u06ff]/.test(titles[i]) && requests.length) {
       add(titles[i] + " الحلقة " + requests[0].episode);
     }
@@ -1595,7 +2249,7 @@ function extraFetchCatalog(request, referer) {
   if (!request.method || request.method === "GET") return fetchTextInfo(request.url, referer, "");
   var headers = requestHeaders(referer, originOf(referer), "text/html,*/*");
   headers["Content-Type"] = "application/x-www-form-urlencoded; charset=UTF-8";
-  var job = fetch(request.url,{method:request.method,headers:headers,body:request.body,skipSizeCheck:true}).then(function (response) {
+  var job = netFetch(request.url,{method:request.method,headers:headers,body:request.body,skipSizeCheck:true}).then(function (response) {
     if (!response || !response.ok) throw new Error("http_" + (response ? response.status : "no_response"));
     return response.text().then(function (body) {
       if (isChallenge(body)) throw new Error("cloudflare_challenge");
@@ -1675,6 +2329,10 @@ function phpCategoryLinks(html, pageUrl, metadata) {
   return links;
 }
 
+// PHP catalogs only print matching episodes in their search results, and those
+// results never include every old episode. Their season category pages do keep
+// the full archive (with pagination), so a family episode page is used only to
+// discover the page-owned category URLs. No URL is guessed from a title.
 function resolvePhpCategoryArchive(metadata, source, requests) {
   var MAX_SEARCH_QUERIES = 4, MAX_CATEGORY_PAGES = 6, bases = source.bases || [], baseIndex = 0;
   function nextBase() {
@@ -1755,6 +2413,11 @@ function resolvePhpCategoryArchive(metadata, source, requests) {
   return nextBase();
 }
 
+
+
+// Metadata titles are TMDB names; some catalogs list another Arabic broadcast
+// name ("ما ذنب فاطمة جول" vs "ما هو ذنب فاطمة جول"). Distinctive Arabic words
+// from the known titles are searched too, then the normal identity checks apply.
 var EXTRA_QUERY_STOPWORDS = {
   "ما": 1, "هو": 1, "هي": 1, "هم": 1, "في": 1, "من": 1, "على": 1, "عن": 1,
   "الى": 1, "مع": 1, "او": 1, "و": 1, "يا": 1, "كل": 1, "هذا": 1, "هذه": 1,
@@ -1776,6 +2439,7 @@ function extraQueryTitles(metadata) {
   }
   var i;
   for (i = 0; i < base.length && i < 8; i++) add(base[i]);
+  // Sites differ on the Arabic article ("طائر الرفراف" vs "الطائر الرفراف").
   var variants = 0;
   for (i = 0; i < base.length && variants < 4; i++) {
     var original = String(base[i] || "");
@@ -1793,6 +2457,8 @@ function extraQueryTitles(metadata) {
   for (i = 0; i < base.length && added < 6; i++) {
     var title = String(base[i] || "");
     if (!/[\u0600-\u06ff]/.test(title)) continue;
+    // Keep the original Arabic spelling (ة/أ) for the site's literal search;
+    // normalization is only used to recognize structural stopwords.
     var words = title.replace(/[^\u0600-\u06ff\s]/g, " ").split(" ");
     for (var w = 0; w < words.length && added < 6; w++) {
       var word = words[w];
@@ -1815,6 +2481,8 @@ function qesehSeriesLinks(html, pageUrl, metadata) {
     var a = wrap($, element), url = absUrl(a.attr("href"), pageUrl);
     if (!url || originOf(url) !== originOf(pageUrl) || !/\/yeni-show\//i.test(url)) return;
     var identity = extraAnchorIdentity(a);
+    // The Turkish original slug is printed in the URL even when the catalog
+    // lists a different Arabic broadcast title (e.g. Kara Para Aşk / العشق المشبوه).
     if (fieldMatchScore(identity + " " + url, metadata.titles) < 80 &&
         !(typeof catalogTitleMatches === "function" && catalogTitleMatches(identity, metadata.titles))) return;
     var key = extraUrlKey(url);
@@ -1874,6 +2542,16 @@ function qesehEmbedUrls(html, pageUrl) {
   return urls.slice(0, 2);
 }
 
+// Qeseh (قصة عشق) keeps the complete archive on its series page. The episode
+// page owns a qesen.net player wrapper whose Arab HD iframe unpacks to HLS.
+// No guessed episode URLs and no stored tokens: the signed media URL is always
+// resolved at request time.
+
+// A catalog can list a different Arabic name than TMDB ("السلطانة كوسم" vs
+// "السلطانة قسم") while the URL keeps the Turkish original slug. One distinctive
+// slug token is enough to probe the page; the page's own title then becomes an
+// alias for the episode checks. Full identity is still enforced by the episode
+// number and the owned URLs.
 function extraSlugAlias(url, titles) {
   var tokens = String(url || "").toLowerCase().split(/[^a-z0-9]+/).filter(function (token) {
     return token.length >= 5;
@@ -1975,9 +2653,9 @@ function resolveQesehSource(metadata, source, requests) {
     if (baseIndex >= bases.length) return Promise.resolve([]);
     var base = bases[baseIndex++];
     var queries = qesehSearchQueries(metadata);
-    return Promise.all(queries.map(function (title) {
+    return searchUntil(queries, function (title) {
       return fetchTextInfo(base + "/?s=" + encodeURIComponent(title), base + "/", "").catch(function () { return null; });
-    })).then(function (pages) {
+    }, function (page) { return qesehSeriesLinks(page.html, page.url, metadata).length > 0; }).then(function (pages) {
       var series = [], seen = {};
       for (var p = 0; p < pages.length; p++) {
         if (!pages[p]) continue;
@@ -2060,6 +2738,7 @@ function resolveQesehSource(metadata, source, requests) {
   });
 }
 
+
 function faselhdEpisodeNumber(url, identity) {
   var decoded = String(url || "");
   try { decoded = decodeURIComponent(decoded); } catch (_) {}
@@ -2122,6 +2801,9 @@ function faselhdPlayerTargets(html, pageUrl) {
   return targets.slice(0, 4);
 }
 
+// FaselHD exposes a small modern Turkish catalog (search is server-side broken),
+// so the resolver walks the site's own paginated category and then the series
+// episode list. Playback iframes are cdnplus/mp4plus, already supported.
 function resolveFaselhdSource(metadata, source, requests) {
   var bases = source.bases || [], baseIndex = 0;
   function nextBase() {
@@ -2193,6 +2875,10 @@ function resolveFaselhdSource(metadata, source, requests) {
   });
 }
 
+
+// Dailymotion's public search API needs no key and the player metadata exposes
+// the real HLS variants (up to 4K). Arabic-subtitled Turkish episodes are
+// matched by the video title itself, so no catalog markup is involved.
 function dailymotionSearchQuery(title, episode) {
   var clean = String(title || "").replace(/\s+/g, " ").trim();
   if (!clean) return "";
@@ -2210,6 +2896,8 @@ function dailymotionArabicCandidate(video, metadata, requests) {
   var evidence = title + " " + description;
   if (/مدبلج|dublaj|dubbed|english[\s_-]*(?:sub|subtitle)|eng[\s_-]*sub|ترجم[ةه]\s+انجليزي/i.test(evidence)) return null;
   if (/اعلان|إعلان|ملخص|مقطع|trailer|fragman|teaser|promo/i.test(title) || Number(video.duration) < 1200) return null;
+  // A search query does not establish the language of its results. In
+  // particular Dailymotion returns "Ezel English Sub" to Arabic queries.
   var arabicClaim = /(?:arabic[\s_-]*(?:sub|subtitle)|(?:sub|subtitle)[\s_-]*arabic|بالعربي[ةه]?|ترجم[ةه]\s+عربي[ةه]?)/i.test(evidence) ||
     (/[\u0600-\u06ff]/.test(title) && /مترجم[ةه]?/.test(title));
   if (!arabicClaim) return null;
@@ -2221,6 +2909,8 @@ function dailymotionArabicCandidate(video, metadata, requests) {
 function resolveDailymotionSource(metadata, source, requests) {
   var titles = extraQueryTitles(metadata).slice(0, 6);
   var queries = [], seenQuery = {};
+  // Interleave numbering candidates so absolute numbering is not starved
+  // when the seasonal request has several translated title aliases.
   for (var t = 0; t < titles.length && queries.length < 6; t++) {
     for (var r = 0; r < requests.length && queries.length < 6; r++) {
       var query = dailymotionSearchQuery(titles[t], requests[r].episode);
@@ -2276,6 +2966,7 @@ function resolveDailymotionSource(metadata, source, requests) {
     return result;
   }).catch(function () { return []; });
 }
+
 
 function okruHtmlDecode(value) {
   return String(value || "")
@@ -2427,11 +3118,15 @@ function resolveExtraSource(metadata, source, requests) {
       })).then(function (parts) {
         var result = [];for (var n = 0; n < parts.length; n++) result = result.concat(parts[n]);
         if (result.length || depth >= 3) return result;
+        // Series links are owned by the catalog and must still match the show.
+        // Search pagination follows only a page-owned next-page link.
         var nextRequests = series.slice(0,3).concat(pagination.slice(0,2));
         if (!nextRequests.length) return [];
         return fetchPages(nextRequests).then(function (nextPages) {return scan(nextPages,depth + 1);});
       });
     }
+    // Current episodes stay cheap. Archive searches use the source's actual
+    // public form/API with Arabic, Turkish, English and accentless aliases.
     return fetchPages([{url:base + "/"}]).then(function (pages) {
       if (pages[0] && originOf(pages[0].url)) {base=originOf(pages[0].url);triedBases[base]=true;}
       return scan(pages,0);
@@ -2457,6 +3152,50 @@ function resolveExtraSource(metadata, source, requests) {
     return deduped;
   });
 }
+// END EXTRA SOURCE ADAPTERS
+
+// The entry is split in two: this file searches the fast catalogs, and
+// providers/krmizi-archive.js is the same code with SOURCE_PROFILE flipped.
+// A source without a profile stays in both entries, so injected or future
+// catalogs are never dropped silently.
+function sourceInProfile() {
+  return true;
+}
+
+function sourcesForProfile() {
+  return SOURCES.concat(typeof EXTRA_SOURCES !== "undefined" ? EXTRA_SOURCES : []);
+}
+
+function profileRequestBudget() {
+  return REQUEST_BUDGET_MS;
+}
+
+/* Serial order, measured on the live catalogs: ShoofLive and Krmizi carry
+ * the airing seasons, Qeseh and 3ick keep the complete archives. Catalogs
+ * that rarely answer go last so they only spend time that is left over.
+ */
+var SERIAL_ORDER_RECENT = ["ShoofLive", "Krmizi", "Qeseh", "3ick", "3skNews", "FaselHD", "Dailymotion"];
+var SERIAL_ORDER_ARCHIVE = ["Qeseh", "3ick", "Krmizi", "ShoofLive", "3skNews", "FaselHD", "Dailymotion"];
+
+function serialSourceOrder(sources, metadata) {
+  var year = metadata && metadata.year || 0;
+  var recent = !year || year >= new Date().getFullYear() - 1;
+  var order = recent ? SERIAL_ORDER_RECENT : SERIAL_ORDER_ARCHIVE;
+  function rank(source) {
+    var index = order.indexOf(source.name);
+    return index < 0 ? order.length : index;
+  }
+  return sources.slice().sort(function (left, right) { return rank(left) - rank(right); });
+}
+
+function serialResultsEnough(streams) {
+  var providers = {}, count = 0, best = 0;
+  for (var i = 0; i < streams.length; i++) {
+    if (!providers[streams[i].provider]) { providers[streams[i].provider] = true; count++; }
+    best = Math.max(best, qualityRank(streams[i].quality));
+  }
+  return count >= 2 && best >= qualityRank("720p");
+}
 
 function getStreams(tmdbId, mediaType, season, episode) {
   var type = String(mediaType || "").toLowerCase();
@@ -2472,13 +3211,36 @@ function getStreams(tmdbId, mediaType, season, episode) {
 
   log("tmdb_id", id);
   log("request", "S" + wantedSeason + "E" + wantedEpisode);
+  log("profile", SOURCE_PROFILE);
+  resetRequestBudget(profileRequestBudget(SOURCE_PROFILE));
 
   var collected = [];
   var pipeline = getTmdbMetadata(id).then(function (metadata) {
     log("titles", metadata.titles.join(" | "));
     if (!metadata.titles.length) { logFailure("tmdb_metadata_not_found"); return []; }
-    var sources = SOURCES.concat(typeof EXTRA_SOURCES !== "undefined" ? EXTRA_SOURCES : []);
-    var jobs = sources.map(function (source) {
+    var sources = sourcesForProfile(SOURCE_PROFILE);
+    SERIAL_DETECTING = false;
+    if (SERIAL_FETCH) {
+      log("mode", "serial");
+      // Catalogs get their own wall clock once the titles are known, capped
+      // well below the host's 60-second limit that discards every result.
+      REQUEST_BUDGET.deadlineAt = Math.min(Date.now() + SERIAL_BUDGET_MS, REQUEST_BUDGET.startedAt + SERIAL_HARD_LIMIT_MS);
+      var ordered = serialSourceOrder(sources, metadata), position = 0;
+      var nextSerialSource = function () {
+        if (position >= ordered.length || budgetExpired() || serialResultsEnough(collected)) return Promise.resolve();
+        var source = ordered[position++];
+        SOURCE_DEADLINE = Date.now() + SERIAL_SOURCE_SLICE_MS;
+        return runSource(source).then(function () {
+          SOURCE_DEADLINE = 0;
+          SERIAL_HAS_RESULTS = collected.length > 0;
+          return nextSerialSource();
+        });
+      };
+      return nextSerialSource().then(function () { return sortStreams(dedupeStreams(collected)); });
+    }
+    return Promise.all(sources.map(runSource)).then(function () { return sortStreams(dedupeStreams(collected)); });
+
+    function runSource(source) {
       log("source", source.name);
       var work = Promise.resolve().then(function () {
         if (source.strategy === "extra") {
@@ -2493,20 +3255,34 @@ function getStreams(tmdbId, mediaType, season, episode) {
           });
           return resolveExtraSource(metadata, source, aliases);
         }
-        var mirrorIndex = 0, mirrors = source.bases || [null];
+        // A catalog match is not a playable episode. Try the next mirror
+        // when this mirror lacks the episode or its player has disappeared.
+        var mirrorIndex = 0, mirrors = source.bases || [null], triedOrigins = {};
         function nextMirror() {
-          if (mirrorIndex >= mirrors.length) return Promise.resolve([]);
+          if (mirrorIndex >= mirrors.length || budgetExpired()) return Promise.resolve([]);
           var mirror = mirrors[mirrorIndex++];
           var candidateSource = mirror ? { name: source.name, bases: [mirror], index: source.index } : source;
           return resolveSeries(metadata, candidateSource).then(function (series) {
-            if (!series) return [];
+            if (!series) {
+              if (SERIAL_FETCH && candidateSource.reachable) mirrorIndex = mirrors.length;
+              return [];
+            }
+            // Mirrors often redirect to one live host. A host that already
+            // answered for this series has nothing new to offer.
+            var seriesOrigin = originOf(series.url);
+            if (triedOrigins[seriesOrigin]) return [];
+            triedOrigins[seriesOrigin] = true;
             log("matched_series", series.url);
             var requests = siteEpisodeRequests(series, metadata, wantedSeason, wantedEpisode), index = 0;
             function nextEpisode() {
-              if (index >= requests.length) return Promise.resolve([]);
+              if (index >= requests.length || budgetExpired()) return Promise.resolve([]);
               var request = requests[index++];
               var candidate = findExactEpisode(series, request.season, request.episode);
-              if (!candidate) return nextEpisode();
+              if (!candidate) {
+                return findEpisodeViaSearch(series, metadata, request).then(function (verified) {
+                  return verified ? resolvePlayer(verified) : nextEpisode();
+                });
+              }
               return verifyEpisodePage(series, candidate, request.season, request.episode, request).then(function (verified) {
                 return verified ? resolvePlayer(verified) : [];
               }).catch(function () { return []; }).then(function (streams) {
@@ -2520,7 +3296,7 @@ function getStreams(tmdbId, mediaType, season, episode) {
         }
         return nextMirror();
       });
-      return withDeadline(work, 32000, "source_timeout " + source.name).catch(function (error) {
+      return withDeadline(work, 18000, "source_timeout " + source.name).catch(function (error) {
         logFailure("source_failed", source.name + " " + errorMessage(error).replace(/api_key=[^&\s]+/gi, "api_key=REDACTED"));
         return [];
       }).then(function (streams) {
@@ -2533,23 +3309,16 @@ function getStreams(tmdbId, mediaType, season, episode) {
         collected = collected.concat(streams);
         return streams;
       });
-    });
-    return Promise.all(jobs).then(function () { return sortStreams(collected); });
+    }
   });
-  return withDeadline(pipeline, 50000, "provider_timeout").catch(function () {
-    return sortStreams(collected);
+  return withDeadline(pipeline, 24000, "provider_timeout").catch(function () {
+    // Keep completed sources when one network never settles before Nuvio's
+    // host execution limit. Each source already has its own shorter deadline.
+    return sortStreams(dedupeStreams(collected));
   }).then(function (streams) {
     streams = arabicOnlyStreams(streams);
-    // 1080p ONLY: drop every other resolution. Tag each returned stream with 🇮🇶.
-    var filtered = [];
-    for (var i = 0; i < streams.length; i++) {
-      if (streams[i].quality === TARGET_QUALITY) {
-        streams[i].language = "🇮🇶";
-        filtered.push(streams[i]);
-      }
-    }
-    log("streams_found", filtered.length);
-    return filtered;
+    log("streams_found", streams.length);
+    return streams;
   });
 }
 
