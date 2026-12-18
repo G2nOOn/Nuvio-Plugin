@@ -1,37 +1,49 @@
 /* Additional catalog adapters. Concatenate into krmizi.js: no extra runtime require.
  * These are separately searched catalogs, not a claim of independent ownership.
  * A source contributes only episode-owned, identity-checked, validated media.
- * 1080p ONLY + 🇮🇶 language tag are enforced globally in getStreams; this block
- * already tags every stream as 🇮🇶 so arabicOnlyStreams passes it untouched.
  */
+// Arabic-translated catalogs only. Original-Turkish catalogs (NOW, DDizi,
+// TVDiziler) were removed in 0.15.0 because they cannot provide Arabic
+// translation; this provider returns Arabic-tagged streams only.
 var EXTRA_SOURCES = [
-  { name: "3skNews", bases: ["https://q.3sk.news", "https://f1.q3sk.monster"], strategy: "extra", language: "🇮🇶" },
-  { name: "Qeseh", bases: ["https://wwv.qeseh.com"], strategy: "extra", search: "qeseh", language: "🇮🇶" },
-  { name: "Qesset", bases: ["https://qesset.com", "https://www.qesset.com"], strategy: "extra", search: "qeseh", language: "🇮🇶" },
-  { name: "FaselHD", bases: ["https://faselhd.watch", "https://faselhd.channel"], strategy: "extra", search: "faselhd", language: "🇮🇶" },
-  { name: "Dailymotion", bases: ["https://www.dailymotion.com"], strategy: "extra", search: "dailymotion", language: "🇮🇶" },
-  { name: "Shahid4U", bases: ["https://sh4u.buzz"], strategy: "extra", search: "php", language: "🇮🇶" },
-  { name: "3ick", bases: ["https://ww4.3ick.club", "https://3iskk.xyz"], strategy: "extra", search: "3ick", language: "🇮🇶" }
+  { name: "3skNews", bases: ["https://3sk.live"], strategy: "extra", language: "ar", profile: "archive" },
+  { name: "Qeseh", bases: ["https://wwv.qeseh.com"], strategy: "extra", search: "qeseh", language: "ar", profile: "fast" },
+  { name: "FaselHD", bases: ["https://faselhd.watch"], strategy: "extra", search: "faselhd", language: "ar", profile: "archive" },
+  { name: "Dailymotion", bases: ["https://www.dailymotion.com"], strategy: "extra", search: "dailymotion", language: "ar", profile: "archive" },
+  { name: "3ick", bases: ["https://ww4.3ick.club"], strategy: "extra", search: "3ick", language: "ar", profile: "fast" }
 ];
+
+// The catalog prints its next numbered mirror whether or not that host
+// resolves. Every candidate path is therefore anchored on the live mirror.
+var THREEICK_LIVE_MIRROR = "https://ww4.3ick.club";
 
 function threeickCatalogAllowed(url) {
   return /^https:\/\/ww\d+\.3ick\.club$/i.test(originOf(url));
 }
 
+function threeickLiveUrl(url) {
+  if (!threeickCatalogAllowed(url)) return "";
+  var origin = originOf(url);
+  if (origin === THREEICK_LIVE_MIRROR) return "";
+  return THREEICK_LIVE_MIRROR + url.substring(origin.length);
+}
+
 function threeickOwnedUrl(value, pageUrl) {
   var url = absUrl(value, pageUrl);
   if (!url || !threeickCatalogAllowed(url) || !threeickCatalogAllowed(pageUrl)) return "";
-  return originOf(pageUrl) + url.substring(originOf(url).length);
+  // Ownership is unchanged: the link must be a numbered catalog host with a
+  // page-owned path. A non-live numbered host is answered by the live mirror.
+  var origin = originOf(pageUrl);
+  return (origin === THREEICK_LIVE_MIRROR ? origin : THREEICK_LIVE_MIRROR) + url.substring(originOf(url).length);
 }
 
 function threeickSession() {
   var cookies = {};
-  function get(url, referer, redirects) {
-    var origin = originOf(url), seed = origin === "https://3iskk.xyz";
-    if (!threeickCatalogAllowed(url) && !seed) return Promise.reject(new Error("3ick_unowned_catalog"));
+  function attempt(url, referer, redirects) {
+    var origin = originOf(url);
     var headers = requestHeaders(referer, "");
     if (cookies[origin]) headers.Cookie = cookies[origin];
-    var work = fetch(url,{headers:headers,redirect:"manual",skipSizeCheck:true}).then(function(response) {
+    var work = netFetch(url,{headers:headers,redirect:"manual",skipSizeCheck:true},true).then(function(response) {
       if (!response) throw new Error("3ick_no_response");
       var location = response.headers && response.headers.get("location");
       if (response.status >= 300 && response.status < 400 && location) {
@@ -42,6 +54,8 @@ function threeickSession() {
       var finalUrl = response.url || url;
       if (!response.ok || !threeickCatalogAllowed(finalUrl)) throw new Error("3ick_http_or_origin");
       var setCookie = response.headers && response.headers.get("set-cookie");
+      // An ordinary catalog session, never copied to media/player hosts or a
+      // different numbered mirror; missing cookies simply fail the watch page.
       var match = String(setCookie || "").match(/(?:^|[,;]\s*)PHPSESSID=([A-Za-z0-9,-]{1,128})(?:;|$)/);
       if (match) cookies[originOf(finalUrl)] = "PHPSESSID=" + match[1];
       return response.text().then(function(html) {
@@ -51,12 +65,26 @@ function threeickSession() {
     });
     return withDeadline(work,6000,"3ick_catalog_timeout");
   }
+  function get(url, referer, redirects) {
+    var origin = originOf(url), seed = origin === "https://3iskk.xyz";
+    if (!threeickCatalogAllowed(url) && !seed) return Promise.reject(new Error("3ick_unowned_catalog"));
+    var work = attempt(url, referer, redirects);
+    // A numbered mirror can stop resolving (DNS/TLS) while the catalog keeps
+    // printing it. The same path is retried once on the live mirror.
+    return withDeadline(work.catch(function (error) {
+      var live = threeickLiveUrl(url);
+      if (!live) throw error;
+      logFailure("3ick_mirror_retry", origin + " -> " + THREEICK_LIVE_MIRROR);
+      return attempt(live, referer, redirects);
+    }),6000,"3ick_catalog_timeout");
+  }
   return {get:get};
 }
 
 function threeickTitleMatches(html, metadata) {
   var $ = cheerio.load(html), heading = $("h1").first().text() || "";
   if (!heading || /مدبلج|mudblij/i.test(heading)) return false;
+  // This catalog's own suffix is structural branding, not a title alias.
   heading = heading.replace(/\s+(?:الاصلي|الأصلي|الاصلية|الأصلية)\s*(?:HD)?\s*$/i,"");
   return typeof catalogTitleMatches === "function" && catalogTitleMatches(heading,metadata.titles);
 }
@@ -126,6 +154,7 @@ function resolve3ickSource(metadata, source, requests) {
         return Promise.all(jobs).then(function(parts) {var result=[];for(var i=0;i<parts.length;i++)result=result.concat(parts[i]);return result;});
       }
       function flatten(parts){var result=[];for(var i=0;i<parts.length;i++)result=result.concat(parts[i]);return result;}
+      // Queries containing apostrophes are rejected by the site (HTTP 403).
       function searchUrl(title){return originOf(home.url) + "/?s=" + encodeURIComponent(String(title).replace(/['\u2019]/g," "));}
       function catalogFallback() {
         var origin = originOf(home.url), jobs = [], page;
@@ -166,9 +195,9 @@ function resolve3ickSource(metadata, source, requests) {
           })).then(flatten);
         });
       }
-      return Promise.all(titles.slice(0,8).map(function(title) {
+      return searchUntil(titles.slice(0,8), function(title) {
         return session.get(searchUrl(title),home.url).then(function(page){return scan(page,false);}).catch(function(){return [];});
-      })).then(function(parts) {
+      }, function(streams) {return streams.length > 0;}).then(function(parts) {
         var result=flatten(parts);
         if (result.length) return result;
         return catalogFallback();
@@ -178,12 +207,8 @@ function resolve3ickSource(metadata, source, requests) {
   return nextBase().then(function(streams) {
     var result=[],seen={};
     for(var i=0;i<streams.length;i++)if(!seen[streams[i].url]) {
-      seen[streams[i].url]=true;
-      streams[i].name=String(streams[i].name || "Krmizi").replace(/^Krmizi/,"3ick");
-      streams[i].title=String(streams[i].title || "Krmizi").replace(/^Krmizi/,"3ick");
-      streams[i].provider="3ick";
-      streams[i].language="🇮🇶";
-      result.push(streams[i]);
+      seen[streams[i].url]=true;streams[i].name=String(streams[i].name || "Krmizi").replace(/^Krmizi/,"3ick");
+      streams[i].title=String(streams[i].title || "Krmizi").replace(/^Krmizi/,"3ick");streams[i].provider="3ick";streams[i].language="ar";result.push(streams[i]);
     }
     return result;
   });
@@ -229,6 +254,7 @@ function extraCatalogLinks(html, pageUrl, metadata, requests, seriesVerified) {
     if (/اعلان|إعلان|تريلر|trailer|fragman/i.test(identity)) return;
     var score = fieldMatchScore(identity, metadata.titles);
     var request = extraRequestMatch(identity, requests);
+    // Navigation/category links are never treated as playable episode pages.
     if (!request && !/\/(?:series|tvshows|dizi|diziler)\/|\/category\.php\?cat=/i.test(url)) return;
     if (score < 80 && !(seriesVerified && request)) return;
     seen[extraUrlKey(url)] = true;
@@ -269,6 +295,7 @@ function extraOwnedPlayerTargets(html, pageUrl) {
   function add(value) {
     var url = absUrl(value, pageUrl);
     if (!url || seen[url]) return;
+    // Only the episode's player container or known public player hosts are used.
     var ownEmbed = originOf(url) === originOf(pageUrl) && /\/(?:embed|player|vid\/ply)\//i.test(url);
     if (!ownEmbed && !extraWrapperAllowed(url) && !anaPlayerAllowed(url) && !directMedia(url) && !supportedDirectEmbed(url) && !dailymotionId(url)) return;
     seen[url] = true;
@@ -342,6 +369,8 @@ function extraSearchRequests(metadata, source, base, requests) {
     seen[title] = true; queries.push(title);
   }
   for (var i = 0; i < titles.length; i++) {
+    // The site's own PHP search has no series index API. A narrow episode
+    // query avoids losing early episodes behind many search-result pages.
     if (source.search === "php" && /[\u0600-\u06ff]/.test(titles[i]) && requests.length) {
       add(titles[i] + " الحلقة " + requests[0].episode);
     }
@@ -356,7 +385,7 @@ function extraFetchCatalog(request, referer) {
   if (!request.method || request.method === "GET") return fetchTextInfo(request.url, referer, "");
   var headers = requestHeaders(referer, originOf(referer), "text/html,*/*");
   headers["Content-Type"] = "application/x-www-form-urlencoded; charset=UTF-8";
-  var job = fetch(request.url,{method:request.method,headers:headers,body:request.body,skipSizeCheck:true}).then(function (response) {
+  var job = netFetch(request.url,{method:request.method,headers:headers,body:request.body,skipSizeCheck:true}).then(function (response) {
     if (!response || !response.ok) throw new Error("http_" + (response ? response.status : "no_response"));
     return response.text().then(function (body) {
       if (isChallenge(body)) throw new Error("cloudflare_challenge");
@@ -436,6 +465,10 @@ function phpCategoryLinks(html, pageUrl, metadata) {
   return links;
 }
 
+// PHP catalogs only print matching episodes in their search results, and those
+// results never include every old episode. Their season category pages do keep
+// the full archive (with pagination), so a family episode page is used only to
+// discover the page-owned category URLs. No URL is guessed from a title.
 function resolvePhpCategoryArchive(metadata, source, requests) {
   var MAX_SEARCH_QUERIES = 4, MAX_CATEGORY_PAGES = 6, bases = source.bases || [], baseIndex = 0;
   function nextBase() {
@@ -516,6 +549,11 @@ function resolvePhpCategoryArchive(metadata, source, requests) {
   return nextBase();
 }
 
+
+
+// Metadata titles are TMDB names; some catalogs list another Arabic broadcast
+// name ("ما ذنب فاطمة جول" vs "ما هو ذنب فاطمة جول"). Distinctive Arabic words
+// from the known titles are searched too, then the normal identity checks apply.
 var EXTRA_QUERY_STOPWORDS = {
   "ما": 1, "هو": 1, "هي": 1, "هم": 1, "في": 1, "من": 1, "على": 1, "عن": 1,
   "الى": 1, "مع": 1, "او": 1, "و": 1, "يا": 1, "كل": 1, "هذا": 1, "هذه": 1,
@@ -537,6 +575,7 @@ function extraQueryTitles(metadata) {
   }
   var i;
   for (i = 0; i < base.length && i < 8; i++) add(base[i]);
+  // Sites differ on the Arabic article ("طائر الرفراف" vs "الطائر الرفراف").
   var variants = 0;
   for (i = 0; i < base.length && variants < 4; i++) {
     var original = String(base[i] || "");
@@ -554,6 +593,8 @@ function extraQueryTitles(metadata) {
   for (i = 0; i < base.length && added < 6; i++) {
     var title = String(base[i] || "");
     if (!/[\u0600-\u06ff]/.test(title)) continue;
+    // Keep the original Arabic spelling (ة/أ) for the site's literal search;
+    // normalization is only used to recognize structural stopwords.
     var words = title.replace(/[^\u0600-\u06ff\s]/g, " ").split(" ");
     for (var w = 0; w < words.length && added < 6; w++) {
       var word = words[w];
@@ -576,6 +617,8 @@ function qesehSeriesLinks(html, pageUrl, metadata) {
     var a = wrap($, element), url = absUrl(a.attr("href"), pageUrl);
     if (!url || originOf(url) !== originOf(pageUrl) || !/\/yeni-show\//i.test(url)) return;
     var identity = extraAnchorIdentity(a);
+    // The Turkish original slug is printed in the URL even when the catalog
+    // lists a different Arabic broadcast title (e.g. Kara Para Aşk / العشق المشبوه).
     if (fieldMatchScore(identity + " " + url, metadata.titles) < 80 &&
         !(typeof catalogTitleMatches === "function" && catalogTitleMatches(identity, metadata.titles))) return;
     var key = extraUrlKey(url);
@@ -635,6 +678,16 @@ function qesehEmbedUrls(html, pageUrl) {
   return urls.slice(0, 2);
 }
 
+// Qeseh (قصة عشق) keeps the complete archive on its series page. The episode
+// page owns a qesen.net player wrapper whose Arab HD iframe unpacks to HLS.
+// No guessed episode URLs and no stored tokens: the signed media URL is always
+// resolved at request time.
+
+// A catalog can list a different Arabic name than TMDB ("السلطانة كوسم" vs
+// "السلطانة قسم") while the URL keeps the Turkish original slug. One distinctive
+// slug token is enough to probe the page; the page's own title then becomes an
+// alias for the episode checks. Full identity is still enforced by the episode
+// number and the owned URLs.
 function extraSlugAlias(url, titles) {
   var tokens = String(url || "").toLowerCase().split(/[^a-z0-9]+/).filter(function (token) {
     return token.length >= 5;
@@ -736,9 +789,9 @@ function resolveQesehSource(metadata, source, requests) {
     if (baseIndex >= bases.length) return Promise.resolve([]);
     var base = bases[baseIndex++];
     var queries = qesehSearchQueries(metadata);
-    return Promise.all(queries.map(function (title) {
+    return searchUntil(queries, function (title) {
       return fetchTextInfo(base + "/?s=" + encodeURIComponent(title), base + "/", "").catch(function () { return null; });
-    })).then(function (pages) {
+    }, function (page) { return qesehSeriesLinks(page.html, page.url, metadata).length > 0; }).then(function (pages) {
       var series = [], seen = {};
       for (var p = 0; p < pages.length; p++) {
         if (!pages[p]) continue;
@@ -814,12 +867,13 @@ function resolveQesehSource(metadata, source, requests) {
       streams[i].name = String(streams[i].name || "Krmizi").replace(/^Krmizi/, source.name);
       streams[i].title = String(streams[i].title || "Krmizi").replace(/^Krmizi/, source.name);
       streams[i].provider = source.name;
-      streams[i].language = "🇮🇶";
+      streams[i].language = "ar";
       result.push(streams[i]);
     }
     return result;
   });
 }
+
 
 function faselhdEpisodeNumber(url, identity) {
   var decoded = String(url || "");
@@ -883,6 +937,9 @@ function faselhdPlayerTargets(html, pageUrl) {
   return targets.slice(0, 4);
 }
 
+// FaselHD exposes a small modern Turkish catalog (search is server-side broken),
+// so the resolver walks the site's own paginated category and then the series
+// episode list. Playback iframes are cdnplus/mp4plus, already supported.
 function resolveFaselhdSource(metadata, source, requests) {
   var bases = source.bases || [], baseIndex = 0;
   function nextBase() {
@@ -947,13 +1004,17 @@ function resolveFaselhdSource(metadata, source, requests) {
       streams[i].name = String(streams[i].name || "Krmizi").replace(/^Krmizi/, source.name);
       streams[i].title = String(streams[i].title || "Krmizi").replace(/^Krmizi/, source.name);
       streams[i].provider = source.name;
-      streams[i].language = "🇮🇶";
+      streams[i].language = "ar";
       result.push(streams[i]);
     }
     return result;
   });
 }
 
+
+// Dailymotion's public search API needs no key and the player metadata exposes
+// the real HLS variants (up to 4K). Arabic-subtitled Turkish episodes are
+// matched by the video title itself, so no catalog markup is involved.
 function dailymotionSearchQuery(title, episode) {
   var clean = String(title || "").replace(/\s+/g, " ").trim();
   if (!clean) return "";
@@ -970,7 +1031,9 @@ function dailymotionArabicCandidate(video, metadata, requests) {
   var title = String(video && video.title || ""), description = String(video && video.description || "");
   var evidence = title + " " + description;
   if (/مدبلج|dublaj|dubbed|english[\s_-]*(?:sub|subtitle)|eng[\s_-]*sub|ترجم[ةه]\s+انجليزي/i.test(evidence)) return null;
-  if (/اعلان|إعلان|ملخص|مقطع|trailer|fragman|teaser|promo/i.test(title) || !(Number(video.duration) >= 1200)) return null;
+  if (/اعلان|إعلان|ملخص|مقطع|trailer|fragman|teaser|promo/i.test(title) || Number(video.duration) < 1200) return null;
+  // A search query does not establish the language of its results. In
+  // particular Dailymotion returns "Ezel English Sub" to Arabic queries.
   var arabicClaim = /(?:arabic[\s_-]*(?:sub|subtitle)|(?:sub|subtitle)[\s_-]*arabic|بالعربي[ةه]?|ترجم[ةه]\s+عربي[ةه]?)/i.test(evidence) ||
     (/[\u0600-\u06ff]/.test(title) && /مترجم[ةه]?/.test(title));
   if (!arabicClaim) return null;
@@ -982,6 +1045,8 @@ function dailymotionArabicCandidate(video, metadata, requests) {
 function resolveDailymotionSource(metadata, source, requests) {
   var titles = extraQueryTitles(metadata).slice(0, 6);
   var queries = [], seenQuery = {};
+  // Interleave numbering candidates so absolute numbering is not starved
+  // when the seasonal request has several translated title aliases.
   for (var t = 0; t < titles.length && queries.length < 6; t++) {
     for (var r = 0; r < requests.length && queries.length < 6; r++) {
       var query = dailymotionSearchQuery(titles[t], requests[r].episode);
@@ -1031,12 +1096,13 @@ function resolveDailymotionSource(metadata, source, requests) {
       streams[i].name = String(streams[i].name || "Krmizi").replace(/^Krmizi/, source.name);
       streams[i].title = String(streams[i].title || "Krmizi").replace(/^Krmizi/, source.name);
       streams[i].provider = source.name;
-      streams[i].language = "🇮🇶";
+      streams[i].language = "ar";
       result.push(streams[i]);
     }
     return result;
   }).catch(function () { return []; });
 }
+
 
 function okruHtmlDecode(value) {
   return String(value || "")
@@ -1134,7 +1200,7 @@ function resolveOkruSource(metadata, source, requests) {
       streams[i].name = String(streams[i].name || "Krmizi").replace(/^Krmizi/, source.name);
       streams[i].title = String(streams[i].title || "Krmizi").replace(/^Krmizi/, source.name);
       streams[i].provider = source.name;
-      streams[i].language = "🇮🇶";
+      streams[i].language = "ar";
       result.push(streams[i]);
     }
     return result;
@@ -1188,11 +1254,15 @@ function resolveExtraSource(metadata, source, requests) {
       })).then(function (parts) {
         var result = [];for (var n = 0; n < parts.length; n++) result = result.concat(parts[n]);
         if (result.length || depth >= 3) return result;
+        // Series links are owned by the catalog and must still match the show.
+        // Search pagination follows only a page-owned next-page link.
         var nextRequests = series.slice(0,3).concat(pagination.slice(0,2));
         if (!nextRequests.length) return [];
         return fetchPages(nextRequests).then(function (nextPages) {return scan(nextPages,depth + 1);});
       });
     }
+    // Current episodes stay cheap. Archive searches use the source's actual
+    // public form/API with Arabic, Turkish, English and accentless aliases.
     return fetchPages([{url:base + "/"}]).then(function (pages) {
       if (pages[0] && originOf(pages[0].url)) {base=originOf(pages[0].url);triedBases[base]=true;}
       return scan(pages,0);
@@ -1212,8 +1282,7 @@ function resolveExtraSource(metadata, source, requests) {
       streams[i].name = String(streams[i].name || "Krmizi").replace(/^Krmizi/,source.name);
       streams[i].title = String(streams[i].title || "Krmizi").replace(/^Krmizi/,source.name);
       streams[i].provider = source.name;
-      // source.language is already "🇮🇶" from EXTRA_SOURCES; fallback guarantees the tag.
-      streams[i].language = source.language || "🇮🇶";
+      if (source.language) streams[i].language = source.language;
       deduped.push(streams[i]);
     }
     return deduped;
